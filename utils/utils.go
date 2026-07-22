@@ -161,6 +161,7 @@ func GetDataByUrl(url string, header map[string]string) (*http.Response, error) 
 	for k, v := range header {
 		req.Header.Set(k, v)
 	}
+	http.DefaultClient.Transport = nil
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("下载失败: %w", err)

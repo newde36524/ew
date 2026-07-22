@@ -507,7 +507,11 @@ func (p *ProxyClient) dialWebSocketWithECH(maxRetries int) (*utils.WebSocketWrap
 		echBytes, echErr := p.Ech.GetECHList()
 		if echErr != nil {
 			if attempt < maxRetries {
-				p.Ech.RefreshECH() //nolint:errcheck
+				err := p.Ech.RefreshECH() //nolint:errcheck
+				if err != nil {
+					fmt.Println(err)
+				}
+				time.Sleep(time.Second)
 				continue
 			}
 			return nil, echErr
@@ -543,7 +547,10 @@ func (p *ProxyClient) dialWebSocketWithECH(maxRetries int) (*utils.WebSocketWrap
 		if dialErr != nil {
 			if strings.Contains(dialErr.Error(), "ECH") && attempt < maxRetries {
 				log.Printf("[ECH] 连接失败，尝试刷新配置 (%d/%d)", attempt, maxRetries)
-				p.Ech.RefreshECH() //nolint:errcheck
+				err := p.Ech.RefreshECH() //nolint:errcheck
+				if err != nil {
+					fmt.Println(err)
+				}
 				time.Sleep(time.Second)
 				continue
 			}

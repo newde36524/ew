@@ -19,7 +19,6 @@ type Ech struct {
 	echDomain string
 	echListMu sync.RWMutex
 	echList   []byte
-	tlsConfig utils.Store[*tls.Config]
 }
 
 func NewEch(dnsServer, echDomain string) *Ech {
@@ -66,8 +65,7 @@ func (e *Ech) BuildTLSConfigWithECH(serverName string, echList []byte) (*tls.Con
 	if len(echList) == 0 {
 		return nil, errors.New("ECH 配置为空，这是必需功能")
 	}
-	// 尝试从缓存获取
-	return e.tlsConfig.GetOrStore(func() (*tls.Config, error) {
+	fn := func() (*tls.Config, error) {
 		config, err := utils.BuildTLSConfigWithECH(serverName)
 		if err != nil {
 			return nil, err
@@ -77,7 +75,8 @@ func (e *Ech) BuildTLSConfigWithECH(serverName string, echList []byte) (*tls.Con
 			return nil, fmt.Errorf("设置 ECH 配置失败（需要 Go 1.23+ 或支持 ECH 的版本）: %w", err)
 		}
 		return config, nil
-	})
+	}
+	return fn()
 }
 
 // setECHConfig 使用反射设置 ECH 配置（ECH 是核心功能，必须成功）

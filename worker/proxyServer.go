@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"time"
+
 	"github.com/newde36524/ew/utils/log"
 
 	"net"
@@ -59,6 +61,7 @@ func (p *ProxyServer) runProxyServer() error {
 		conn, err := listener.Accept()
 		if err != nil {
 			log.Printf("[代理] 接受连接失败: %v", err)
+			time.Sleep(time.Second)
 			continue
 		}
 
