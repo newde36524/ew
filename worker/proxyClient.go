@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,10 +58,11 @@ func (p *ProxyClient) ClientAddr() string {
 	return p.clientAddr
 }
 
-func (p *ProxyClient) wait() {
+func (p *ProxyClient) wait() error {
 	p.done <- struct{}{}
 	close(p.done)
-	p.wsConn.Close() //nolint:errcheck
+	p.Conn.Close()          //nolint:errcheck
+	return p.wsConn.Close() //nolint:errcheck
 }
 
 func (p *ProxyClient) ReadFirstByte() byte {
@@ -99,18 +101,18 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 	requestURL := strings.TrimPrefix(req.URL.String(), "//")
 
 	switch method {
-	case "CONNECT":
+	case http.MethodConnect:
 		// HTTPS 隧道代理 - 需要发送 200 响应
-		log.Printf("[HTTP-CONNECT] %s -> %s", p.clientAddr, requestURL)
-		if err := p.handleTunnel(requestURL, utils.ModeHTTPConnect, ""); err != nil {
+		// log.Printf("[HTTP-CONNECT] %s -> %s", p.clientAddr, requestURL)
+		if err := p.handleTunnel(requestURL, utils.ModeHTTPConnect, "", http.MethodConnect); err != nil {
 			if !utils.IsNormalCloseError(err) {
 				log.Printf("[HTTP-CONNECT] %s 代理失败: %v", p.clientAddr, err)
 			}
 		}
 
-	case "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "TRACE":
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodHead, http.MethodOptions, http.MethodPatch, http.MethodTrace:
 		// HTTP 代理 - 直接转发，不发送 200 响应
-		log.Printf("[HTTP-%s] %s -> %s", method, p.clientAddr, requestURL)
+		// log.Printf("[HTTP-%s] %s -> %s", method, p.clientAddr, requestURL)
 
 		target := req.Host
 		// 添加默认端口
@@ -126,7 +128,7 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 		firstFrame := buf.String()
 
 		// 使用 modeHTTPProxy 模式（不发送 200 响应）
-		if err := p.handleTunnel(target, utils.ModeHTTPProxy, firstFrame); err != nil {
+		if err := p.handleTunnel(target, utils.ModeHTTPProxy, firstFrame, method); err != nil {
 			if !utils.IsNormalCloseError(err) {
 				log.Printf("[HTTP-%s] %s 代理失败: %v", method, p.clientAddr, err)
 			}
@@ -138,7 +140,7 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 	}
 }
 
-func (p *ProxyClient) handleTunnel(target string, mode int, firstFrame string) error {
+func (p *ProxyClient) handleTunnel(target string, mode int, firstFrame, method string) error {
 	// 解析目标地址
 	targetHost, _, err := net.SplitHostPort(target)
 	if err != nil {
@@ -147,18 +149,18 @@ func (p *ProxyClient) handleTunnel(target string, mode int, firstFrame string) e
 
 	// 检查是否应该绕过代理（直连）
 	if p.IPLoader.ShouldBypassProxy(targetHost) {
-		log.Printf("[分流] %s -> %s (直连，绕过代理)", p.clientAddr, target)
+		log.Printf("[分流][%s] %s -> %s (直连，绕过代理)", method, p.clientAddr, target)
 		return utils.HandleDirectConnection(p.Conn, target, p.clientAddr, mode, firstFrame)
 	}
 
 	// 走代理
-	log.Printf("[分流] %s -> %s (通过代理)", p.clientAddr, target)
+	// log.Printf("[分流][%s] %s -> %s (通过代理)", method, p.clientAddr, target)
 
 	if err := p.connenct(target, mode, firstFrame); err != nil {
 		return err
 	}
 
-	log.Printf("[代理] %s 已连接: %s", p.clientAddr, target)
+	log.Printf("[分流][%s] %s 已连接: %s (通过代理)", method, p.clientAddr, target)
 
 	// 双向转发
 	// Client -> Server
@@ -167,8 +169,11 @@ func (p *ProxyClient) handleTunnel(target string, mode int, firstFrame string) e
 	// Server -> Client
 	go p.serverToClient()
 
-	p.wait()
-	log.Printf("[代理] %s 已断开: %s", p.clientAddr, target)
+	if err := p.wait(); err != nil {
+		log.Printf("[分流][%s] %s 断开异常: %v", method, p.clientAddr, err)
+	} else {
+		log.Printf("[分流][%s] %s 已断开: %s", method, p.clientAddr, target)
+	}
 	return nil
 }
 
@@ -199,7 +204,7 @@ func (p *ProxyClient) clientToServer() error {
 	for {
 		n, err := p.Conn.Read(buf)
 		if err != nil {
-			p.wsConn.WriteMessage(websocket.TextMessage, []byte("CLOSE")) //nolint:errcheck
+			p.wsConn.WriteMessage(websocket.TextMessage, CLOSE) //nolint:errcheck
 			return err
 		}
 
@@ -209,6 +214,8 @@ func (p *ProxyClient) clientToServer() error {
 		}
 	}
 }
+
+var CLOSE = []byte("CLOSE")
 
 func (p *ProxyClient) serverToClient() error {
 	defer func() {
@@ -224,8 +231,8 @@ func (p *ProxyClient) serverToClient() error {
 		}
 
 		if mt == websocket.TextMessage {
-			if len(msg) == 5 && string(msg) == "CLOSE" {
-				return err
+			if slices.Equal(msg, CLOSE) {
+				return errors.New("CLOSE")
 			}
 		}
 		if _, err := p.Conn.Write(msg); err != nil {
@@ -317,7 +324,7 @@ func (p *ProxyClient) handleSOCKS5() {
 
 		log.Printf("[SOCKS5] %s -> %s", p.clientAddr, target)
 
-		if err := p.handleTunnel(target, utils.ModeSOCKS5, ""); err != nil {
+		if err := p.handleTunnel(target, utils.ModeSOCKS5, "", http.MethodConnect); err != nil {
 			if !utils.IsNormalCloseError(err) {
 				log.Printf("[SOCKS5] %s 代理失败: %v", p.clientAddr, err)
 			}

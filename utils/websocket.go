@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -13,6 +14,7 @@ import (
 type WebSocketWrap struct {
 	wsConn   *websocket.Conn
 	stopPing chan struct{}
+	mu       sync.Mutex
 }
 
 func NewWebSocketWrap(wsConn *websocket.Conn) *WebSocketWrap {
@@ -23,6 +25,8 @@ func NewWebSocketWrap(wsConn *websocket.Conn) *WebSocketWrap {
 }
 
 func (w *WebSocketWrap) WriteMessage(messageType int, data []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.wsConn.WriteMessage(messageType, data)
 }
 
