@@ -32,7 +32,7 @@ func NewProxyServer(listenAddr string, clientConfig *ProxyClientConfig, ipLoader
 
 func (p *ProxyServer) Run() error {
 	log.Printf("[启动] 正在获取 ECH 配置...")
-	if err := p.Ech.PrepareECH(); err != nil {
+	if _, err := p.Ech.GetECHList(); err != nil {
 		log.Fatalf("[启动] 获取 ECH 配置失败: %v", err)
 	}
 	p.IPLoader.LoadWithRoutingMode()
@@ -60,7 +60,7 @@ func (p *ProxyServer) runProxyServer() error {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			log.Printf("[代理] 接受连接失败: %v", err)
+			log.Printf("[代理] 建立连接失败: %v", err)
 			time.Sleep(time.Second)
 			continue
 		}

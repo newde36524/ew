@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/newde36524/ew/utils/log"
-
 	"reflect"
 	"sync"
 
@@ -17,7 +15,7 @@ import (
 type Ech struct {
 	dnsServer string
 	echDomain string
-	echListMu sync.RWMutex
+	echListMu sync.Mutex
 	echList   []byte
 }
 
@@ -28,35 +26,24 @@ func NewEch(dnsServer, echDomain string) *Ech {
 	}
 }
 
-func (e *Ech) PrepareECH() error {
-	echBase64, err := utils.QueryHTTPSRecord(e.echDomain, e.dnsServer)
-	if err != nil {
-		return fmt.Errorf("DNS 查询失败: %w", err)
-	}
-	if len(echBase64) == 0 {
-		return errors.New("未找到 ECH 参数")
-	}
-	raw, err := base64.StdEncoding.DecodeString(echBase64)
-	if err != nil {
-		return fmt.Errorf("ECH 解码失败: %w", err)
-	}
-	e.echListMu.Lock()
-	e.echList = raw
-	e.echListMu.Unlock()
-	log.Printf("[ECH] 配置已加载，长度: %d 字节", len(raw))
-	return nil
-}
-
-func (e *Ech) RefreshECH() error {
-	log.Printf("[ECH] 刷新配置...")
-	return e.PrepareECH()
-}
-
 func (e *Ech) GetECHList() ([]byte, error) {
-	e.echListMu.RLock()
-	defer e.echListMu.RUnlock()
 	if len(e.echList) == 0 {
-		return nil, errors.New("ECH 配置未加载")
+		e.echListMu.Lock()
+		defer e.echListMu.Unlock()
+		if len(e.echList) == 0 {
+			echBase64, err := utils.QueryHTTPSRecord(e.echDomain, e.dnsServer)
+			if err != nil {
+				return nil, fmt.Errorf("DNS 查询失败: %w", err)
+			}
+			if len(echBase64) == 0 {
+				return nil, errors.New("未找到 ECH 参数")
+			}
+			raw, err := base64.StdEncoding.DecodeString(echBase64)
+			if err != nil {
+				return nil, fmt.Errorf("ECH 解码失败: %w", err)
+			}
+			e.echList = raw
+		}
 	}
 	return e.echList, nil
 }

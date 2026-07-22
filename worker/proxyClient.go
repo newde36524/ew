@@ -130,7 +130,7 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 		// 使用 modeHTTPProxy 模式（不发送 200 响应）
 		if err := p.handleTunnel(target, utils.ModeHTTPProxy, firstFrame, method); err != nil {
 			if !utils.IsNormalCloseError(err) {
-				log.Printf("[HTTP-%s] %s 代理失败: %v", method, p.clientAddr, err)
+				log.Printf("[%s] %s 代理失败: %v", method, p.clientAddr, err)
 			}
 		}
 
@@ -178,17 +178,19 @@ func (p *ProxyClient) handleTunnel(target string, mode int, firstFrame, method s
 }
 
 func (p *ProxyClient) connenct(target string, mode int, firstFrame string) error {
-	wsConn, err := p.dialWebSocketWithECH(2)
+	wsConn, err := p.dialWebSocketWithECH()
 	if err != nil {
 		utils.SendErrorResponse(p.Conn, mode)
 		return err
 	}
-	go wsConn.KeepAlive() // 保活
-	p.wsConn = wsConn
 
 	if err := wsConn.Connenct(p.Conn, target, firstFrame, mode); err != nil {
 		return err
 	}
+
+	go wsConn.KeepAlive() // 保活
+
+	p.wsConn = wsConn
 	return nil
 }
 
@@ -495,7 +497,7 @@ func (p *ProxyClient) handleDNSQuery(udpConn *net.UDPConn, clientAddr *net.UDPAd
 	log.Printf("[UDP-DNS] DoH 查询成功，响应 %d 字节", len(dnsResponse))
 }
 
-func (p *ProxyClient) dialWebSocketWithECH(maxRetries int) (*utils.WebSocketWrap, error) {
+func (p *ProxyClient) dialWebSocketWithECH() (*utils.WebSocketWrap, error) {
 	host, port, path, err := utils.ParseServerAddr(p.clientConfig.ServerAddr)
 	if err != nil {
 		return nil, err
@@ -503,64 +505,43 @@ func (p *ProxyClient) dialWebSocketWithECH(maxRetries int) (*utils.WebSocketWrap
 
 	wsURL := fmt.Sprintf("wss://%s:%s%s", host, port, path)
 
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		echBytes, echErr := p.Ech.GetECHList()
-		if echErr != nil {
-			if attempt < maxRetries {
-				err := p.Ech.RefreshECH() //nolint:errcheck
-				if err != nil {
-					fmt.Println(err)
-				}
-				time.Sleep(time.Second)
-				continue
-			}
-			return nil, echErr
-		}
-
-		tlsCfg, tlsErr := p.Ech.BuildTLSConfigWithECH(p.clientConfig.ServerAddr, echBytes)
-		if tlsErr != nil {
-			return nil, tlsErr
-		}
-
-		dialer := websocket.Dialer{
-			TLSClientConfig: tlsCfg,
-			Subprotocols: func() []string {
-				if len(p.clientConfig.Token) == 0 {
-					return nil
-				}
-				return []string{p.clientConfig.Token}
-			}(),
-			HandshakeTimeout: 10 * time.Second,
-		}
-
-		if len(p.clientConfig.ServerIP) != 0 {
-			dialer.NetDial = func(network, address string) (net.Conn, error) {
-				_, port, err := net.SplitHostPort(address)
-				if err != nil {
-					return nil, err
-				}
-				return net.DialTimeout(network, net.JoinHostPort(p.clientConfig.ServerIP, port), 10*time.Second)
-			}
-		}
-
-		wsConn, _, dialErr := dialer.Dial(wsURL, nil)
-		if dialErr != nil {
-			if strings.Contains(dialErr.Error(), "ECH") && attempt < maxRetries {
-				log.Printf("[ECH] 连接失败，尝试刷新配置 (%d/%d)", attempt, maxRetries)
-				err := p.Ech.RefreshECH() //nolint:errcheck
-				if err != nil {
-					fmt.Println(err)
-				}
-				time.Sleep(time.Second)
-				continue
-			}
-			return nil, dialErr
-		}
-
-		return utils.NewWebSocketWrap(wsConn), nil
+	echBytes, echErr := p.Ech.GetECHList()
+	if echErr != nil {
+		return nil, echErr
 	}
 
-	return nil, errors.New("连接失败，已达最大重试次数")
+	tlsCfg, tlsErr := p.Ech.BuildTLSConfigWithECH(p.clientConfig.ServerAddr, echBytes)
+	if tlsErr != nil {
+		return nil, tlsErr
+	}
+
+	dialer := websocket.Dialer{
+		TLSClientConfig: tlsCfg,
+		Subprotocols: func() []string {
+			if len(p.clientConfig.Token) == 0 {
+				return nil
+			}
+			return []string{p.clientConfig.Token}
+		}(),
+		HandshakeTimeout: 10 * time.Second,
+	}
+
+	if len(p.clientConfig.ServerIP) != 0 {
+		dialer.NetDial = func(network, address string) (net.Conn, error) {
+			_, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			return net.DialTimeout(network, net.JoinHostPort(p.clientConfig.ServerIP, port), 10*time.Second)
+		}
+	}
+
+	wsConn, _, dialErr := dialer.Dial(wsURL, nil)
+	if dialErr != nil {
+		return nil, dialErr
+	}
+
+	return utils.NewWebSocketWrap(wsConn), nil
 }
 
 // queryDoHForProxy 通过 ECH 转发 DNS 查询到 Cloudflare DoH
@@ -603,7 +584,7 @@ func (p *ProxyClient) queryDoHForProxy(dnsQuery []byte) ([]byte, error) {
 	}
 
 	// 发送 DoH 请求
-	req, err := http.NewRequest("POST", dohURL, bytes.NewReader(dnsQuery))
+	req, err := http.NewRequest(http.MethodPost, dohURL, bytes.NewReader(dnsQuery))
 	if err != nil {
 		return nil, err
 	}
