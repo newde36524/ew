@@ -12,6 +12,7 @@ func (s *Store[T]) Set(t T) {
 	s.rwLocker.Lock()
 	defer s.rwLocker.Unlock()
 	s.data = t
+	s.isStore = true
 }
 
 func (s *Store[T]) Get() T {
@@ -21,20 +22,14 @@ func (s *Store[T]) Get() T {
 }
 
 func (s *Store[T]) GetOrStore(fn func() (T, error)) (T, error) {
+	s.rwLocker.Lock()
+	defer s.rwLocker.Unlock()
 	if !s.isStore {
-		s.rwLocker.Lock()
-		defer s.rwLocker.Unlock()
-		if !s.isStore {
-			v, err := fn()
-			if err != nil {
-				return v, err
-			}
-			s.data = v
-			s.isStore = true
-			return s.data, nil
+		v, err := fn()
+		if err != nil {
+			return v, err
 		}
+		s.data, s.isStore = v, true
 	}
-	s.rwLocker.RLock()
-	defer s.rwLocker.RUnlock()
 	return s.data, nil
 }

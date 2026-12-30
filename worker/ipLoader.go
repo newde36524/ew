@@ -4,16 +4,18 @@ package worker
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
-
-	"github.com/newde36524/ew/utils/log"
-
 	"net"
+	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/newde36524/ew/utils"
+	"github.com/newde36524/ew/utils/log"
 )
 
 // ipRange 表示一个IPv4 IP范围
@@ -28,7 +30,15 @@ type ipRangeV6 struct {
 	end   [16]byte
 }
 
+type decision struct {
+	ready   chan struct{}
+	direct  bool
+	expires time.Time
+}
 type IPLoader struct {
+	mu     sync.Mutex
+	cache  map[string]*decision
+	lookup func(context.Context, string, string) ([]net.IP, error)
 	// 中国IP列表（IPv4）
 	chinaIPRanges utils.Store[[]ipRange]
 
@@ -42,6 +52,8 @@ type IPLoader struct {
 func NewIPLoader(routingMode string) *IPLoader {
 	return &IPLoader{
 		routingMode: routingMode,
+		cache:       make(map[string]*decision),
+		lookup:      net.DefaultResolver.LookupIP,
 		ipv4DataSync: utils.NewFileSync("IPV4", "chn_ip.txt", func() ([]byte, error) {
 			url := "https://gh-proxy.com/https://raw.githubusercontent.com/mayaxcn/china-ip-list/refs/heads/master/chn_ip.txt"
 			log.Printf("[下载] 正在下载 IP 列表")
@@ -50,6 +62,9 @@ func NewIPLoader(routingMode string) *IPLoader {
 				return nil, fmt.Errorf("自动下载 IPv4 列表失败: %w", err)
 			}
 			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("下载 IP 列表失败: %s", resp.Status)
+			}
 			content, err := io.ReadAll(resp.Body)
 			if err != nil {
 				return nil, fmt.Errorf("读取下载内容失败: %w", err)
@@ -65,6 +80,9 @@ func NewIPLoader(routingMode string) *IPLoader {
 				return nil, nil // IPv6 列表下载失败不算致命错误
 			}
 			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("下载 IP 列表失败: %s", resp.Status)
+			}
 			content, err := io.ReadAll(resp.Body)
 			if err != nil {
 				return nil, fmt.Errorf("读取下载内容失败: %w", err)
@@ -123,10 +141,11 @@ func (i *IPLoader) IsChinaIP(ipStr string) bool {
 		}
 
 		// 二分查找
-		left, right := 0, len(i.chinaIPRanges.Get())
+		ranges := i.chinaIPRanges.Get()
+		left, right := 0, len(ranges)
 		for left < right {
 			mid := (left + right) / 2
-			r := i.chinaIPRanges.Get()[mid]
+			r := ranges[mid]
 			if ipUint32 < r.start {
 				right = mid
 			} else if ipUint32 > r.end {
@@ -144,10 +163,11 @@ func (i *IPLoader) IsChinaIP(ipStr string) bool {
 		copy(ipArray[:], ipBytes)
 
 		// 二分查找IPv6
-		left, right := 0, len(i.chinaIPV6Ranges.Get())
+		ranges := i.chinaIPV6Ranges.Get()
+		left, right := 0, len(ranges)
 		for left < right {
 			mid := (left + right) / 2
-			r := i.chinaIPV6Ranges.Get()[mid]
+			r := ranges[mid]
 
 			// 比较起始IP
 			cmpStart := utils.CompareIPv6(ipArray, r.start)
@@ -294,36 +314,59 @@ func (i *IPLoader) LoadChinaIPV6List() error {
 }
 
 // ShouldBypassProxy 根据分流模式判断是否应该绕过代理（直连）
-func (i *IPLoader) ShouldBypassProxy(targetHost string) bool {
-	if i.routingMode == None {
-		// "不改变代理"模式：所有流量都直连
-		return true
+func (i *IPLoader) ShouldBypassProxy(host string) bool {
+	return i.route(context.Background(), host)
+}
+
+func (i *IPLoader) route(ctx context.Context, host string) bool {
+	if i.routingMode != BypassCN {
+		return i.routingMode == None
 	}
-	if i.routingMode == Global {
-		// "全局代理"模式：所有流量都走代理
-		return false
+	if net.ParseIP(host) != nil {
+		return i.IsChinaIP(host)
 	}
-	if i.routingMode == BypassCN {
-		// "跳过中国大陆"模式：检查是否是中国IP
-		// 先尝试解析为IP
-		if ip := net.ParseIP(targetHost); ip != nil {
-			return i.IsChinaIP(targetHost)
-		}
-		// 如果是域名，先解析IP
-		ips, err := net.LookupIP(targetHost)
-		if err != nil {
-			// 解析失败，默认走代理
+	host = strings.ToLower(host)
+	i.mu.Lock()
+	if d := i.cache[host]; d != nil && (d.expires.IsZero() || time.Now().Before(d.expires)) {
+		i.mu.Unlock()
+		select {
+		case <-d.ready:
+			return d.direct
+		case <-ctx.Done():
 			return false
 		}
-		// 检查所有解析到的IP，如果有一个是中国IP，就直连
-		for _, ip := range ips {
-			if i.IsChinaIP(ip.String()) {
-				return true
+	}
+	// Pending entries also coalesce concurrent lookups for the same name.
+	if len(i.cache) >= 10000 {
+		for k, d := range i.cache {
+			if !d.expires.IsZero() {
+				delete(i.cache, k)
+				break
 			}
 		}
-		// 都不是中国IP，走代理
-		return false
 	}
-	// 未知模式，默认走代理
-	return false
+	d := &decision{ready: make(chan struct{})}
+	if len(i.cache) < 10000 {
+		i.cache[host] = d
+	}
+	i.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := i.lookup(ctx, "ip", host)
+	ttl := time.Minute
+	if err != nil || len(ips) == 0 {
+		ttl = 5 * time.Second
+	} else {
+		for _, ip := range ips {
+			if i.IsChinaIP(ip.String()) {
+				d.direct = true
+				break
+			}
+		}
+	}
+	i.mu.Lock()
+	d.expires = time.Now().Add(ttl)
+	close(d.ready)
+	i.mu.Unlock()
+	return d.direct
 }

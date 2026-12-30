@@ -2,30 +2,30 @@
 package utils
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
-// QueryHTTPSRecord 通过 DoH 查询 HTTPS 记录
-func QueryHTTPSRecord(domain, dnsServer string) (string, error) {
+type DialFunc func(context.Context, string, string) (net.Conn, error)
+
+// LookupECH 返回 HTTPS 记录中的 ECH 配置和 TTL。
+func LookupECH(ctx context.Context, domain, dnsServer string, client *http.Client) ([]byte, time.Duration, error) {
 	dohURL := dnsServer
 	if !strings.HasPrefix(dohURL, "https://") && !strings.HasPrefix(dohURL, "http://") {
 		dohURL = "https://" + dohURL
 	}
-	return queryDoH(domain, dohURL)
-}
-
-// queryDoH 执行 DoH 查询（用于获取 ECH 配置）
-func queryDoH(domain, dohURL string) (string, error) {
 	u, err := url.Parse(dohURL)
 	if err != nil {
-		return "", fmt.Errorf("无效的 DoH URL: %v", err)
+		return nil, 0, fmt.Errorf("无效的 DoH URL: %v", err)
 	}
 
 	dnsQuery := buildDNSQuery(domain, typeHTTPS)
@@ -35,23 +35,28 @@ func queryDoH(domain, dohURL string) (string, error) {
 	q.Set("dns", dnsBase64)
 	u.RawQuery = q.Encode()
 
-	resp, err := GetDataByUrl(u.String(), map[string]string{
-		"Accept":       "application/dns-message",
-		"Content-Type": "application/dns-message",
-	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/dns-message")
+	if client == nil {
+		client = downloadClient
+	}
+	resp, err := client.Do(req)
 
 	if err != nil {
-		return "", fmt.Errorf("DoH 请求失败: %v", err)
+		return nil, 0, fmt.Errorf("DoH 请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("DoH 服务器返回错误: %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("DoH 服务器返回错误: %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
-		return "", fmt.Errorf("读取 DoH 响应失败: %v", err)
+		return nil, 0, fmt.Errorf("读取 DoH 响应失败: %v", err)
 	}
 
 	return parseDNSResponse(body)
@@ -68,13 +73,13 @@ func buildDNSQuery(domain string, qtype uint16) []byte {
 	return query
 }
 
-func parseDNSResponse(response []byte) (string, error) {
+func parseDNSResponse(response []byte) ([]byte, time.Duration, error) {
 	if len(response) < 12 {
-		return "", errors.New("响应过短")
+		return nil, 0, errors.New("响应过短")
 	}
 	ancount := binary.BigEndian.Uint16(response[6:8])
 	if ancount == 0 {
-		return "", errors.New("无应答记录")
+		return nil, 0, errors.New("无应答记录")
 	}
 
 	offset := 12
@@ -99,6 +104,7 @@ func parseDNSResponse(response []byte) (string, error) {
 			break
 		}
 		rrType := binary.BigEndian.Uint16(response[offset : offset+2])
+		ttl := binary.BigEndian.Uint32(response[offset+4 : offset+8])
 		offset += 8
 		dataLen := binary.BigEndian.Uint16(response[offset : offset+2])
 		offset += 2
@@ -110,16 +116,16 @@ func parseDNSResponse(response []byte) (string, error) {
 
 		if rrType == typeHTTPS {
 			if ech := parseHTTPSRecord(data); len(ech) != 0 {
-				return ech, nil
+				return ech, time.Duration(ttl) * time.Second, nil
 			}
 		}
 	}
-	return "", nil
+	return nil, 0, nil
 }
 
-func parseHTTPSRecord(data []byte) string {
+func parseHTTPSRecord(data []byte) []byte {
 	if len(data) < 2 {
-		return ""
+		return nil
 	}
 	offset := 2
 	if offset < len(data) && data[offset] == 0 {
@@ -140,8 +146,8 @@ func parseHTTPSRecord(data []byte) string {
 		value := data[offset : offset+int(length)]
 		offset += int(length)
 		if key == 5 {
-			return base64.StdEncoding.EncodeToString(value)
+			return append([]byte(nil), value...)
 		}
 	}
-	return ""
+	return nil
 }

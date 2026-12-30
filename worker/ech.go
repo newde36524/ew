@@ -1,104 +1,139 @@
 package worker
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
-	"fmt"
-
-	"reflect"
+	"net/http"
 	"sync"
+	"time"
 
 	"github.com/newde36524/ew/utils"
+	"github.com/newde36524/ew/utils/log"
 )
 
+// A generation is immutable once published. Active connections keep their old config.
 type Ech struct {
-	dnsServer string
-	echDomain string
-	echListMu sync.Mutex
-	echList   []byte
+	dial      utils.DialFunc
+	bootstrap *http.Client
+	mu        sync.Mutex
+	refreshMu sync.Mutex
+	lookup    func(context.Context) ([]byte, time.Duration, error)
+	list      []byte
+	ttl       time.Duration
+	configs   map[string]*tls.Config
+	clients   map[string]*http.Client
+	dnsSlots  chan struct{}
 }
 
 func NewEch(dnsServer, echDomain string) *Ech {
-	return &Ech{
-		dnsServer: dnsServer,
-		echDomain: echDomain,
-	}
+	return NewEchWithDialer(dnsServer, echDomain, nil)
 }
 
-func (e *Ech) GetECHList() ([]byte, error) {
-	if len(e.echList) == 0 {
-		e.echListMu.Lock()
-		defer e.echListMu.Unlock()
-		if len(e.echList) == 0 {
-			echBase64, err := utils.QueryHTTPSRecord(e.echDomain, e.dnsServer)
-			if err != nil {
-				return nil, fmt.Errorf("DNS 查询失败: %w", err)
-			}
-			if len(echBase64) == 0 {
-				return nil, errors.New("未找到 ECH 参数")
-			}
-			raw, err := base64.StdEncoding.DecodeString(echBase64)
-			if err != nil {
-				return nil, fmt.Errorf("ECH 解码失败: %w", err)
-			}
-			e.echList = raw
-		}
+func NewEchWithDialer(dnsServer, echDomain string, dial utils.DialFunc) *Ech {
+	var client *http.Client
+	if dial != nil {
+		client = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: dial, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second}}
 	}
-	return e.echList, nil
+	return &Ech{dial: dial, bootstrap: client, lookup: func(ctx context.Context) ([]byte, time.Duration, error) {
+		return utils.LookupECH(ctx, echDomain, dnsServer, client)
+	}, dnsSlots: make(chan struct{}, 64)}
 }
 
-func (e *Ech) BuildTLSConfigWithECH(serverName string, echList []byte) (*tls.Config, error) {
-	if len(echList) == 0 {
-		return nil, errors.New("ECH 配置为空，这是必需功能")
-	}
-	fn := func() (*tls.Config, error) {
-		config, err := utils.BuildTLSConfigWithECH(serverName)
-		if err != nil {
-			return nil, err
+func (e *Ech) refresh(ctx context.Context, initial bool) error {
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	if initial {
+		e.mu.Lock()
+		ready := len(e.list) > 0
+		e.mu.Unlock()
+		if ready {
+			return nil
 		}
-		// 使用反射设置 ECH 字段（ECH 是核心功能，必须设置成功）
-		if err := e.setECHConfig(config, echList); err != nil {
-			return nil, fmt.Errorf("设置 ECH 配置失败（需要 Go 1.23+ 或支持 ECH 的版本）: %w", err)
-		}
-		return config, nil
 	}
-	return fn()
-}
-
-// setECHConfig 使用反射设置 ECH 配置（ECH 是核心功能，必须成功）
-func (e *Ech) setECHConfig(config *tls.Config, echList []byte) error {
-	configValue := reflect.ValueOf(config).Elem()
-
-	// 设置 EncryptedClientHelloConfigList（必需）
-	field1 := configValue.FieldByName("EncryptedClientHelloConfigList")
-	if !field1.IsValid() || !field1.CanSet() {
-		return fmt.Errorf("EncryptedClientHelloConfigList 字段不可用，需要 Go 1.23+ 版本")
+	raw, ttl, err := e.lookup(ctx)
+	if err != nil {
+		return err
 	}
-	field1.Set(reflect.ValueOf(echList))
-
-	// 设置 EncryptedClientHelloRejectionVerify（必需）
-	field2 := configValue.FieldByName("EncryptedClientHelloRejectionVerify")
-	if !field2.IsValid() || !field2.CanSet() {
-		return fmt.Errorf("EncryptedClientHelloRejectionVerify 字段不可用，需要 Go 1.23+ 版本")
+	if len(raw) == 0 {
+		return errors.New("未找到 ECH 参数")
 	}
-	rejectionFunc := func(cs tls.ConnectionState) error {
-		return errors.New("服务器拒绝 ECH")
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.ttl = max(time.Minute, min(ttl, time.Hour))
+	if bytes.Equal(raw, e.list) {
+		return nil
 	}
-	field2.Set(reflect.ValueOf(rejectionFunc))
-
+	for _, c := range e.clients {
+		c.CloseIdleConnections()
+	}
+	e.list = raw
+	e.configs = make(map[string]*tls.Config)
+	e.clients = make(map[string]*http.Client)
 	return nil
 }
 
-func (e *Ech) GetTlsCfg() (*tls.Config, error) {
-	echBytes, err := e.GetECHList()
-	if err != nil {
-		return nil, fmt.Errorf("获取 ECH 配置失败: %w", err)
+func (e *Ech) GetECHList() ([]byte, error) {
+	if err := e.refresh(context.Background(), true); err != nil {
+		return nil, err
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return bytes.Clone(e.list), nil
+}
 
-	tlsCfg, err := e.BuildTLSConfigWithECH("cloudflare-dns.com", echBytes)
-	if err != nil {
-		return nil, fmt.Errorf("构建 TLS 配置失败: %w", err)
+func (e *Ech) refreshLoop(ctx context.Context) {
+	e.mu.Lock()
+	delay := e.ttl
+	e.mu.Unlock()
+	retry := time.Minute
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if err := e.refresh(ctx, false); err != nil {
+			log.Printf("ECH 刷新失败，保留旧配置: %v", err)
+			delay = retry
+			retry = min(retry*2, 15*time.Minute)
+		} else {
+			retry = time.Minute
+			e.mu.Lock()
+			delay = e.ttl
+			e.mu.Unlock()
+		}
 	}
-	return tlsCfg, nil
+}
+
+func (e *Ech) tlsConfig(host string) *tls.Config {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.configLocked(host)
+}
+
+func (e *Ech) configLocked(host string) *tls.Config {
+	if c := e.configs[host]; c != nil {
+		return c
+	}
+	c := &tls.Config{
+		MinVersion:                     tls.VersionTLS13,
+		ServerName:                     host,
+		EncryptedClientHelloConfigList: e.list,
+		ClientSessionCache:             tls.NewLRUClientSessionCache(64),
+	}
+	e.configs[host] = c
+	return c
+}
+
+func (e *Ech) closeIdle() {
+	if e.bootstrap != nil {
+		e.bootstrap.CloseIdleConnections()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, c := range e.clients {
+		c.CloseIdleConnections()
+	}
 }

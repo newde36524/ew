@@ -6,21 +6,13 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
-
-	"github.com/newde36524/ew/utils/log"
-
 	"net"
 	"net/http"
 	"strings"
 	"time"
 )
 
-func init() {
-	http.DefaultClient.Timeout = 30 * time.Second
-	if transport, ok := http.DefaultClient.Transport.(*http.Transport); ok {
-		transport.Proxy = nil
-	}
-}
+var downloadClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true}}
 
 // IpToUint32 将IP地址转换为uint32
 func IpToUint32(ip net.IP) uint32 {
@@ -101,68 +93,16 @@ func SendSuccessResponse(conn io.ReadWriter, mode int) error {
 	return nil
 }
 
-// HandleDirectConnection 处理直连（绕过代理）
-func HandleDirectConnection(conn io.ReadWriter, target, clientAddr string, mode int, firstFrame string) error {
-	// 解析目标地址
-	_, _, err := net.SplitHostPort(target)
-	if err != nil {
-		// 如果没有端口，根据模式添加默认端口
-		var port string
-		if mode == ModeHTTPConnect || mode == ModeHTTPProxy {
-			port = "443"
-		} else {
-			port = "80"
-		}
-		target = net.JoinHostPort(target, port)
-	}
-
-	// 直接连接到目标
-	targetConn, err := net.DialTimeout("tcp", target, 10*time.Second)
-	if err != nil {
-		SendErrorResponse(conn, mode)
-		return fmt.Errorf("直连失败: %w", err)
-	}
-	defer targetConn.Close()
-
-	// 发送成功响应
-	if err := SendSuccessResponse(conn, mode); err != nil {
-		return err
-	}
-
-	// 如果有预设的第一帧数据，先发送
-	if len(firstFrame) != 0 {
-		if _, err := targetConn.Write([]byte(firstFrame)); err != nil {
-			return err
-		}
-	}
-
-	// 双向转发
-	done := make(chan bool, 2)
-
-	// Client -> Target
-	go func() {
-		io.Copy(targetConn, conn)
-		done <- true
-	}()
-
-	// Target -> Client
-	go func() {
-		io.Copy(conn, targetConn)
-		done <- true
-	}()
-
-	<-done
-	log.Printf("[分流] %s 直连已断开: %s", clientAddr, target)
-	return nil
-}
-
 func GetDataByUrl(url string, header map[string]string) (*http.Response, error) {
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
 	for k, v := range header {
 		req.Header.Set(k, v)
 	}
-	http.DefaultClient.Transport = nil
-	resp, err := http.DefaultClient.Do(req)
+
+	resp, err := downloadClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("下载失败: %w", err)
 	}

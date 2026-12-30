@@ -2,11 +2,10 @@ package utils
 
 import (
 	"fmt"
-
-	"github.com/newde36524/ew/utils/log"
-
 	"os"
 	"path/filepath"
+
+	"github.com/newde36524/ew/utils/log"
 )
 
 type DataSync interface {
@@ -16,7 +15,6 @@ type DataSync interface {
 type FileSync struct {
 	tag      string
 	fileName string
-	data     []byte
 	source   func() ([]byte, error)
 }
 
@@ -40,6 +38,8 @@ func (f *FileSync) Sync() (data []byte, err error) {
 	if info, err := os.Stat(fileFullName); os.IsNotExist(err) {
 		needDownload = true
 		log.Printf("[加载] %s 列表文件不存在，将自动下载", f.tag)
+	} else if err != nil {
+		return nil, err
 	} else if info.Size() == 0 {
 		needDownload = true
 		log.Printf("[加载] %s 列表文件为空，将自动下载", f.tag)
@@ -53,7 +53,7 @@ func (f *FileSync) Sync() (data []byte, err error) {
 			return nil, fmt.Errorf("保存文件失败: %w", err)
 		}
 		log.Printf("[下载] 已保存到: %s", fileFullName)
-		f.data = data
+
 		return data, nil
 	}
 	return os.ReadFile(fileFullName)

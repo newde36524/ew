@@ -5,9 +5,11 @@
 package utils
 
 import (
+	"context"
+	"errors"
 	"fmt"
-
-	"github.com/newde36524/ew/utils/log"
+	"net"
+	"time"
 
 	"os/exec"
 	"strings"
@@ -28,238 +30,128 @@ func GetProxyBypassList() []string {
 	return baseBypass
 }
 
-// ProxyState 保存代理状态
 type ProxyState struct {
-	Enabled     bool
-	ProxyServer string
-	BypassList  []string
+	Enabled    bool
+	Host, Port string
+	BypassList []string
 }
 
-var (
-	originalState *ProxyState
-	stateMutex    sync.Mutex
-)
+var stateMutex sync.Mutex
+var originalState map[string]ProxyState
 
-// SetSystemProxy 设置 macOS 系统代理
-func SetSystemProxy(enabled bool, listenAddr, routingMode string) error {
-	// 解析监听地址
-	host := "127.0.0.1"
-	port := listenAddr
-	if strings.Contains(listenAddr, ":") {
-		parts := strings.Split(listenAddr, ":")
-		if len(parts) == 2 {
-			host = parts[0]
-			port = parts[1]
-		}
-	}
-
-	// 获取所有网络服务
-	cmd := exec.Command("networksetup", "-listallnetworkservices")
-	output, err := cmd.CombinedOutput()
+var networkSetup = func(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "networksetup", args...).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("获取网络服务列表失败: %v", err)
+		return "", fmt.Errorf("networksetup %s: %w (%s)", args[0], err, out)
 	}
-
-	// 解析网络服务列表（跳过第一行说明）
-	lines := strings.Split(string(output), "\n")
-	var services []string
-	for i, line := range lines {
-		line = strings.TrimSpace(line)
-		if i == 0 || len(line) == 0 || strings.HasPrefix(line, "*") {
-			continue
-		}
-		services = append(services, line)
-	}
-
-	// 获取绕过列表
-	bypassList := GetProxyBypassList()
-
-	// 对每个网络服务设置代理
-	for _, service := range services {
-		if enabled {
-			// 设置 SOCKS 代理
-			cmd := exec.Command("networksetup", "-setsocksfirewallproxy", service, host, port)
-			if err := cmd.Run(); err != nil {
-				log.Printf("[系统] 设置 %s 的 SOCKS 代理失败: %v\n", service, err)
-				continue
-			}
-
-			// 设置绕过列表
-			args := []string{"-setsocksfirewallproxybypassdomains", service}
-			args = append(args, bypassList...)
-			cmd = exec.Command("networksetup", args...)
-			if err := cmd.Run(); err != nil {
-				log.Printf("[系统] 设置 %s 的绕过列表失败: %v\n", service, err)
-				continue
-			}
-
-			// 启用 SOCKS 代理
-			cmd = exec.Command("networksetup", "-setsocksfirewallproxystate", service, "on")
-			if err := cmd.Run(); err != nil {
-				log.Printf("[系统] 启用 %s 的 SOCKS 代理失败: %v\n", service, err)
-				continue
-			}
-		} else {
-			// 关闭 SOCKS 代理
-			cmd := exec.Command("networksetup", "-setsocksfirewallproxystate", service, "off")
-			if err := cmd.Run(); err != nil {
-				log.Printf("[系统] 关闭 %s 的 SOCKS 代理失败: %v\n", service, err)
-				continue
-			}
-		}
-	}
-
-	if enabled {
-		log.Printf("[系统] macOS 代理已设置: %s:%s, 分流模式: %s\n", host, port, routingMode)
-	} else {
-		log.Println("[系统] macOS 代理已关闭")
-	}
-
-	return nil
+	return strings.TrimSpace(string(out)), nil
 }
 
-// getCurrentProxyState 获取当前代理状态
-func getCurrentProxyState(service string) (*ProxyState, error) {
-	state := &ProxyState{}
-
-	// 获取 SOCKS 代理状态
-	cmd := exec.Command("networksetup", "-getsocksfirewallproxy", service)
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		outputStr := string(output)
-		if strings.Contains(outputStr, "Enabled: Yes") {
-			state.Enabled = true
-			// 解析服务器和端口
-			lines := strings.Split(outputStr, "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "Server:") {
-					state.ProxyServer = strings.TrimSpace(strings.TrimPrefix(line, "Server:"))
-				}
-			}
-		}
-	}
-
-	// 获取绕过列表
-	cmd = exec.Command("networksetup", "-getsocksfirewallproxybypassdomains", service)
-	output, err = cmd.CombinedOutput()
-	if err == nil {
-		bypassList := strings.Fields(string(output))
-		state.BypassList = bypassList
-	}
-
-	return state, nil
-}
-
-// SaveProxyState 保存当前代理状态
 func SaveProxyState() error {
 	stateMutex.Lock()
 	defer stateMutex.Unlock()
-
-	// 获取所有网络服务
-	cmd := exec.Command("networksetup", "-listallnetworkservices")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("获取网络服务列表失败: %v", err)
-	}
-
-	// 解析网络服务列表（跳过第一行说明）
-	lines := strings.Split(string(output), "\n")
-	var services []string
-	for i, line := range lines {
-		line = strings.TrimSpace(line)
-		if i == 0 || len(line) == 0 || strings.HasPrefix(line, "*") {
-			continue
-		}
-		services = append(services, line)
-	}
-
-	if len(services) == 0 {
-		return fmt.Errorf("未找到网络服务")
-	}
-
-	// 使用第一个网络服务的状态
-	state, err := getCurrentProxyState(services[0])
+	listing, err := networkSetup("-listallnetworkservices")
 	if err != nil {
 		return err
 	}
-
-	originalState = state
-	log.Printf("[系统] 已保存当前代理状态: enabled=%v, server=%s\n", state.Enabled, state.ProxyServer)
+	states := make(map[string]ProxyState)
+	for i, line := range strings.Split(listing, "\n") {
+		service := strings.TrimSpace(line)
+		if i == 0 || service == "" || strings.HasPrefix(service, "*") {
+			continue
+		}
+		raw, err := networkSetup("-getsocksfirewallproxy", service)
+		if err != nil {
+			return err
+		}
+		var state ProxyState
+		known := false
+		for _, field := range strings.Split(raw, "\n") {
+			k, v, _ := strings.Cut(field, ":")
+			v = strings.TrimSpace(v)
+			switch k {
+			case "Enabled":
+				known = v == "Yes" || v == "No"
+				state.Enabled = v == "Yes"
+			case "Server":
+				state.Host = v
+			case "Port":
+				state.Port = v
+			}
+		}
+		if !known || state.Enabled && (state.Host == "" || state.Port == "") {
+			return fmt.Errorf("无法读取 %s 的 SOCKS 设置", service)
+		}
+		bypass, err := networkSetup("-getproxybypassdomains", service)
+		if err != nil {
+			return err
+		}
+		if bypass != "" && !strings.HasPrefix(bypass, "There aren't any") {
+			state.BypassList = strings.Split(bypass, "\n")
+		}
+		states[service] = state
+	}
+	if len(states) == 0 {
+		return errors.New("未找到网络服务")
+	}
+	originalState = states
 	return nil
 }
 
-// RestoreProxyState 恢复代理状态
+func applyProxy(service string, state ProxyState) error {
+	var err error
+	if state.Host != "" && state.Port != "" {
+		_, err = networkSetup("-setsocksfirewallproxy", service, state.Host, state.Port)
+	}
+	domains := state.BypassList
+	if len(domains) == 0 {
+		domains = []string{"Empty"}
+	}
+	_, bypassErr := networkSetup(append([]string{"-setproxybypassdomains", service}, domains...)...)
+	enabled := "off"
+	if state.Enabled {
+		enabled = "on"
+	}
+	_, enableErr := networkSetup("-setsocksfirewallproxystate", service, enabled)
+	return errors.Join(err, bypassErr, enableErr)
+}
+
+func SetSystemProxy(enabled bool, listenAddr, routingMode string) error {
+	stateMutex.Lock()
+	defer stateMutex.Unlock()
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return err
+	}
+	if host == "" || host == "0.0.0.0" {
+		host = "127.0.0.1"
+	}
+	if host == "::" {
+		host = "::1"
+	}
+	if len(originalState) == 0 {
+		return errors.New("未保存代理状态")
+	}
+	for service := range originalState {
+		if err := applyProxy(service, ProxyState{enabled, host, port, GetProxyBypassList()}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func RestoreProxyState() error {
 	stateMutex.Lock()
 	defer stateMutex.Unlock()
-
-	if originalState == nil {
-		log.Println("[系统] 无需恢复代理状态（未修改过）")
-		return nil
-	}
-	defer func() {
-		originalState = nil
-	}()
-
-	// 获取所有网络服务
-	cmd := exec.Command("networksetup", "-listallnetworkservices")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("获取网络服务列表失败: %v", err)
-	}
-
-	// 解析网络服务列表（跳过第一行说明）
-	lines := strings.Split(string(output), "\n")
-	var services []string
-	for i, line := range lines {
-		line = strings.TrimSpace(line)
-		if i == 0 || len(line) == 0 || strings.HasPrefix(line, "*") {
-			continue
-		}
-		services = append(services, line)
-	}
-
-	// 对每个网络服务恢复代理
-	for _, service := range services {
-		if originalState.Enabled && len(originalState.ProxyServer) != 0 {
-			// 解析服务器地址
-			parts := strings.Split(originalState.ProxyServer, ":")
-			if len(parts) == 2 {
-				host := parts[0]
-				port := parts[1]
-
-				// 设置 SOCKS 代理
-				cmd := exec.Command("networksetup", "-setsocksfirewallproxy", service, host, port)
-				if err := cmd.Run(); err != nil {
-					log.Printf("[系统] 恢复 %s 的 SOCKS 代理失败: %v\n", service, err)
-					continue
-				}
-
-				// 设置绕过列表
-				if len(originalState.BypassList) > 0 {
-					args := []string{"-setsocksfirewallproxybypassdomains", service}
-					args = append(args, originalState.BypassList...)
-					cmd = exec.Command("networksetup", args...)
-					if err := cmd.Run(); err != nil {
-						log.Printf("[系统] 恢复 %s 的绕过列表失败: %v\n", service, err)
-					}
-				}
-
-				// 启用 SOCKS 代理
-				cmd = exec.Command("networksetup", "-setsocksfirewallproxystate", service, "on")
-				if err := cmd.Run(); err != nil {
-					log.Printf("[系统] 启用 %s 的 SOCKS 代理失败: %v\n", service, err)
-				}
-			}
+	var result error
+	for service, state := range originalState {
+		if err := applyProxy(service, state); err != nil {
+			result = errors.Join(result, err)
 		} else {
-			// 关闭 SOCKS 代理
-			cmd := exec.Command("networksetup", "-setsocksfirewallproxystate", service, "off")
-			if err := cmd.Run(); err != nil {
-				log.Printf("[系统] 关闭 %s 的 SOCKS 代理失败: %v\n", service, err)
-			}
+			delete(originalState, service)
 		}
 	}
-
-	log.Printf("[系统] 已恢复代理状态: enabled=%v, server=%s\n", originalState.Enabled, originalState.ProxyServer)
-	return nil
+	return result
 }

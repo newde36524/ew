@@ -1,14 +1,17 @@
 package worker
 
 import (
+	"context"
+	"errors"
+	"net"
+	"sync"
 	"time"
 
 	"github.com/newde36524/ew/utils/log"
-
-	"net"
 )
 
 type ProxyServer struct {
+	pool         *warmPool
 	listenAddr   string
 	clientConfig *ProxyClientConfig
 	IPLoader     *IPLoader
@@ -16,9 +19,15 @@ type ProxyServer struct {
 }
 
 type ProxyClientConfig struct {
-	ServerAddr string
-	ServerIP   string
-	Token      string
+	workers        *endpointPool
+	Preconnect     int
+	WSReceiveBytes int
+	NoFallback     bool
+	ServerAddr     string
+	ServerIP       string
+	Token          string
+	MaxConnections int
+	Timings        bool
 }
 
 func NewProxyServer(listenAddr string, clientConfig *ProxyClientConfig, ipLoader *IPLoader, ech *Ech) *ProxyServer {
@@ -30,50 +39,85 @@ func NewProxyServer(listenAddr string, clientConfig *ProxyClientConfig, ipLoader
 	}
 }
 
-func (p *ProxyServer) Run() error {
-	log.Printf("[启动] 正在获取 ECH 配置...")
+func (p *ProxyServer) Listen() (net.Listener, error) {
 	if _, err := p.Ech.GetECHList(); err != nil {
-		log.Fatalf("[启动] 获取 ECH 配置失败: %v", err)
+		return nil, err
 	}
 	p.IPLoader.LoadWithRoutingMode()
-
-	return p.runProxyServer()
+	return net.Listen("tcp", p.listenAddr)
 }
 
-func (p *ProxyServer) runProxyServer() error {
-	listener, err := net.Listen("tcp", p.listenAddr)
+func (p *ProxyServer) Run() error {
+	l, err := p.Listen()
 	if err != nil {
-		log.Fatalf("[代理] 监听失败: %v", err)
+		return err
 	}
-	defer listener.Close() //nolint:errcheck
+	return p.Serve(context.Background(), l)
+}
 
-	log.Printf("[代理] 服务器启动: %s (支持 SOCKS5 和 HTTP)", p.listenAddr)
-
-	// //关闭控制台日志输出提升性能
-	// log.Default().SetOutput(io.Discard)
-
-	log.Printf("[代理] 后端服务器: %s", p.clientConfig.ServerAddr)
-	if len(p.clientConfig.ServerIP) != 0 {
-		log.Printf("[代理] 使用固定 IP: %s", p.clientConfig.ServerIP)
+func (p *ProxyServer) Serve(ctx context.Context, l net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { cancel(); l.Close(); wg.Wait(); p.Ech.closeIdle() }()
+	stop := context.AfterFunc(ctx, func() { l.Close() })
+	defer stop()
+	wg.Add(1)
+	go func() { defer wg.Done(); p.Ech.refreshLoop(ctx) }()
+	if n := p.clientConfig.Preconnect; n > 0 && p.IPLoader.routingMode != None {
+		p.pool = p.startPool(ctx, &wg, min(n, 4))
 	}
-
+	var slots chan struct{}
+	if n := p.clientConfig.MaxConnections; n > 0 {
+		slots = make(chan struct{}, n)
+	}
+	log.Printf("[启动] 监听 %s", l.Addr())
 	for {
-		conn, err := listener.Accept()
+		conn, err := l.Accept()
 		if err != nil {
-			log.Printf("[代理] 建立连接失败: %v", err)
-			time.Sleep(time.Second)
-			continue
+			if ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			if ne, ok := err.(net.Error); !ok || !ne.Temporary() {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(time.Second):
+				continue
+			}
 		}
-
-		go p.handleConnection(conn)
+		if slots != nil {
+			select {
+			case slots <- struct{}{}:
+			default:
+				conn.Close()
+				continue
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if slots != nil {
+				defer func() { <-slots }()
+			}
+			stop := context.AfterFunc(ctx, func() { conn.Close() })
+			defer stop()
+			p.handleConnection(ctx, conn)
+		}()
 	}
 }
 
-func (p *ProxyServer) handleConnection(conn net.Conn) {
+func (p *ProxyServer) handleConnection(ctx context.Context, conn net.Conn) {
 	defer conn.Close() //nolint:errcheck
 
 	proxyClient := NewProxyClient(conn, conn.RemoteAddr().String(), p.clientConfig, p.IPLoader, p.Ech)
 
+	proxyClient.ctx = ctx
+	proxyClient.pool = p.pool
 	// 使用 switch 判断协议类型
 	firstByte := proxyClient.ReadFirstByte()
 	switch firstByte {

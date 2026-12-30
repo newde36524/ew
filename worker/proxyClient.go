@@ -4,14 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"slices"
+	"net/http/httptrace"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -19,6 +21,7 @@ import (
 	"github.com/newde36524/ew/utils/log"
 )
 
+var wsPool sync.Pool
 var (
 	headerBlacklist = map[string]bool{
 		"proxy-connection":    true,
@@ -28,19 +31,21 @@ var (
 	// 使用 sync.Pool 复用缓冲区
 	bufferPool = sync.Pool{
 		New: func() any {
-			return make([]byte, 32*1024)
+			return new([32 * 1024]byte)
 		},
 	}
 )
 
 type ProxyClient struct {
+	pool         *warmPool
 	Conn         net.Conn
-	wsConn       *utils.WebSocketWrap
+	ctx          context.Context
+	reader       io.Reader
+	request      *http.Request
 	clientAddr   string
 	clientConfig *ProxyClientConfig
 	IPLoader     *IPLoader
 	Ech          *Ech
-	done         chan struct{}
 }
 
 func NewProxyClient(conn net.Conn, clientAddr string, config *ProxyClientConfig, ipLoader *IPLoader, ech *Ech) *ProxyClient {
@@ -50,19 +55,13 @@ func NewProxyClient(conn net.Conn, clientAddr string, config *ProxyClientConfig,
 		IPLoader:     ipLoader,
 		Ech:          ech,
 		clientAddr:   clientAddr,
-		done:         make(chan struct{}),
+		ctx:          context.Background(),
+		reader:       conn,
 	}
 }
 
 func (p *ProxyClient) ClientAddr() string {
 	return p.clientAddr
-}
-
-func (p *ProxyClient) wait() error {
-	p.done <- struct{}{}
-	close(p.done)
-	p.Conn.Close()          //nolint:errcheck
-	return p.wsConn.Close() //nolint:errcheck
 }
 
 func (p *ProxyClient) ReadFirstByte() byte {
@@ -73,7 +72,7 @@ func (p *ProxyClient) ReadFirstByte() byte {
 	if err != nil || n == 0 {
 		return 0
 	}
-	p.Conn.SetDeadline(time.Time{})
+	p.Conn.SetDeadline(time.Now().Add(10 * time.Second))
 	return buf[0]
 }
 
@@ -97,6 +96,7 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 		}
 	}
 
+	p.reader = reader
 	method := req.Method
 	requestURL := strings.TrimPrefix(req.URL.String(), "//")
 
@@ -104,7 +104,7 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 	case http.MethodConnect:
 		// HTTPS 隧道代理 - 需要发送 200 响应
 		// log.Printf("[HTTP-CONNECT] %s -> %s", p.clientAddr, requestURL)
-		if err := p.handleTunnel(requestURL, utils.ModeHTTPConnect, "", http.MethodConnect); err != nil {
+		if err := p.handleTunnel(requestURL, utils.ModeHTTPConnect, http.MethodConnect); err != nil {
 			if !utils.IsNormalCloseError(err) {
 				log.Printf("[HTTP-CONNECT] %s 代理失败: %v", p.clientAddr, err)
 			}
@@ -116,19 +116,12 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 
 		target := req.Host
 		// 添加默认端口
-		if !strings.Contains(target, ":") {
-			target += ":80"
+		if _, _, err := net.SplitHostPort(target); err != nil {
+			target = net.JoinHostPort(strings.Trim(target, "[]"), "80")
 		}
 
-		buf := bytes.NewBuffer(nil)
-		if err := req.Write(buf); err != nil {
-			log.Printf("[HTTP-%s] %s 请求构造失败: %v", method, p.clientAddr, err)
-			return
-		}
-		firstFrame := buf.String()
-
-		// 使用 modeHTTPProxy 模式（不发送 200 响应）
-		if err := p.handleTunnel(target, utils.ModeHTTPProxy, firstFrame, method); err != nil {
+		p.request = req
+		if err := p.handleTunnel(target, utils.ModeHTTPProxy, method); err != nil {
 			if !utils.IsNormalCloseError(err) {
 				log.Printf("[%s] %s 代理失败: %v", method, p.clientAddr, err)
 			}
@@ -140,104 +133,249 @@ func (p *ProxyClient) handleHTTP(firstByte byte) {
 	}
 }
 
-func (p *ProxyClient) handleTunnel(target string, mode int, firstFrame, method string) error {
-	// 解析目标地址
-	targetHost, _, err := net.SplitHostPort(target)
+type timedWriter struct{ conn net.Conn }
+
+func (w timedWriter) Write(b []byte) (int, error) {
+	w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	return w.conn.Write(b)
+}
+
+func (p *ProxyClient) timing(stage string, start time.Time) {
+	if p.clientConfig.Timings {
+		log.Printf("[耗时] %s %s %s", p.clientAddr, stage, time.Since(start))
+	}
+}
+
+// Only transport failures before CONNECTED are retryable. No client payload
+// has been forwarded here. In particular, never replay a live tunnel.
+func setupInterrupted(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		websocket.IsCloseError(err, websocket.CloseAbnormalClosure)
+}
+
+func (p *ProxyClient) handleTunnel(target string, mode int, method string) error {
+	p.Conn.SetDeadline(time.Time{})
+	host, _, err := net.SplitHostPort(target)
 	if err != nil {
-		targetHost = target
+		host = strings.Trim(target, "[]")
+		target = net.JoinHostPort(host, "443")
 	}
-
-	// 检查是否应该绕过代理（直连）
-	if p.IPLoader.ShouldBypassProxy(targetHost) {
-		log.Printf("[分流][%s] %s -> %s (直连，绕过代理)", method, p.clientAddr, target)
-		return utils.HandleDirectConnection(p.Conn, target, p.clientAddr, mode, firstFrame)
-	}
-
-	// 走代理
-	// log.Printf("[分流][%s] %s -> %s (通过代理)", method, p.clientAddr, target)
-
-	if err := p.connenct(target, mode, firstFrame); err != nil {
-		return err
-	}
-
-	log.Printf("[分流][%s] %s 已连接: %s (通过代理)", method, p.clientAddr, target)
-
-	// 双向转发
-	// Client -> Server
-	go p.clientToServer()
-
-	// Server -> Client
-	go p.serverToClient()
-
-	if err := p.wait(); err != nil {
-		log.Printf("[分流][%s] %s 断开异常: %v", method, p.clientAddr, err)
+	start := time.Now()
+	direct := p.IPLoader.route(p.ctx, host)
+	p.timing("route", start)
+	var up io.Writer
+	var dst io.Writer = timedWriter{p.Conn}
+	var down func() error
+	var remote io.Closer
+	var heartbeatDone chan struct{}
+	if direct {
+		start = time.Now()
+		c, e := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(p.ctx, "tcp", target)
+		p.timing("direct", start)
+		if e != nil {
+			p.fail(mode)
+			return e
+		}
+		stop := context.AfterFunc(p.ctx, func() { c.Close() })
+		defer stop()
+		remote = c
+		up = timedWriter{c}
+		down = func() error { return pump(dst, c) }
 	} else {
-		log.Printf("[分流][%s] %s 已断开: %s", method, p.clientAddr, target)
-	}
-	return nil
-}
-
-func (p *ProxyClient) connenct(target string, mode int, firstFrame string) error {
-	wsConn, err := p.dialWebSocketWithECH()
-	if err != nil {
-		utils.SendErrorResponse(p.Conn, mode)
-		return err
-	}
-
-	if err := wsConn.Connenct(p.Conn, target, firstFrame, mode); err != nil {
-		return err
-	}
-
-	go wsConn.KeepAlive() // 保活
-
-	p.wsConn = wsConn
-	return nil
-}
-
-func (p *ProxyClient) clientToServer() error {
-	defer func() {
-		select {
-		case <-p.done:
-		default:
-		}
-	}()
-	buf := bufferPool.Get().([]byte)
-	defer bufferPool.Put(buf)
-	for {
-		n, err := p.Conn.Read(buf)
-		if err != nil {
-			p.wsConn.WriteMessage(websocket.TextMessage, CLOSE) //nolint:errcheck
-			return err
-		}
-
-		err = p.wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
-		if err != nil {
-			return err
-		}
-	}
-}
-
-var CLOSE = []byte("CLOSE")
-
-func (p *ProxyClient) serverToClient() error {
-	defer func() {
-		select {
-		case <-p.done:
-		default:
-		}
-	}()
-	for {
-		mt, msg, err := p.wsConn.ReadMessage()
-		if err != nil {
-			return err
-		}
-
-		if mt == websocket.TextMessage {
-			if slices.Equal(msg, CLOSE) {
-				return errors.New("CLOSE")
+		var ws *utils.WebSocketWrap
+		if p.clientConfig.workers != nil {
+			var e error
+			ws, e = p.connectPool(target, mode)
+			if e != nil {
+				p.fail(mode)
+				return e
+			}
+			stop := context.AfterFunc(p.ctx, func() { ws.Close() })
+			defer stop()
+		} else {
+			start = time.Now()
+			var warm bool
+			var e error
+			ws, warm, e = p.acquire()
+			retried := false
+			if e != nil && p.ctx.Err() == nil && setupInterrupted(e) {
+				retried = true
+				if p.clientConfig.Timings {
+					log.Printf("[建连重试] %s upgrade %v", p.clientAddr, e)
+				}
+				ws, e = p.dialWebSocketWithECH()
+			}
+			if warm {
+				p.timing("preconnect-hit", start)
+			} else {
+				p.timing("websocket", start)
+			}
+			if e != nil {
+				p.fail(mode)
+				return e
+			}
+			start = time.Now()
+			e = p.openTarget(ws, target, mode)
+			if e != nil && !retried && p.ctx.Err() == nil && (setupInterrupted(e) || (warm && !strings.HasPrefix(e.Error(), "ERROR:"))) {
+				if p.clientConfig.Timings {
+					log.Printf("[建连重试] %s connect ray=%s %v", p.clientAddr, ws.RayID, e)
+				}
+				// No success response or application bytes have been sent yet.
+				ws.Close()
+				ws, e = p.dialWebSocketWithECH()
+				if e != nil {
+					p.fail(mode)
+					return e
+				}
+				e = p.openTarget(ws, target, mode)
+			}
+			stop := context.AfterFunc(p.ctx, func() { ws.Close() })
+			defer stop()
+			p.timing("worker-connect "+target, start)
+			if e != nil {
+				ws.Close()
+				p.fail(mode)
+				return e
 			}
 		}
-		if _, err := p.Conn.Write(msg); err != nil {
+		remote = ws
+		up = ws
+		down = func() error { return receive(ws, dst) }
+		heartbeatDone = make(chan struct{})
+		go func() { defer close(heartbeatDone); ws.KeepAlive() }()
+	}
+	defer func() {
+		remote.Close()
+		if heartbeatDone != nil {
+			<-heartbeatDone
+		}
+	}()
+	p.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := utils.SendSuccessResponse(p.Conn, mode); err != nil {
+		return err
+	}
+	p.Conn.SetWriteDeadline(time.Time{})
+	log.Printf("[分流][%s] %s -> %s direct=%t", method, p.clientAddr, target, direct)
+	var upload, download *meter
+	started := time.Now()
+	if p.clientConfig.Timings {
+		upload = &meter{writer: up}
+		download = &meter{writer: dst, client: p.clientAddr, target: target, last: started}
+		up, dst = upload, download
+	}
+	result := relay(p.Conn, remote, func() error {
+		if p.request != nil {
+			if err := p.request.Write(up); err != nil {
+				return err
+			}
+		}
+		return pump(up, p.reader)
+	}, down)
+	if ws, ok := remote.(*utils.WebSocketWrap); ok && ws.WorkerID > 0 && websocket.IsCloseError(result.err, websocket.CloseAbnormalClosure) && p.ctx.Err() == nil {
+		p.clientConfig.workers.record(ws.WorkerID-1, 0, result.err, time.Now())
+	}
+	if upload != nil {
+		reason := "EOF"
+		if result.err != nil {
+			reason = result.err.Error()
+		}
+		id := 0
+		ray, route := "-", "direct"
+		if ws, ok := remote.(*utils.WebSocketWrap); ok {
+			id = ws.WorkerID
+			ray, route = ws.RayID, ws.WorkerRoute
+		}
+		log.Printf("[结束] %s %s %s duration=%s up=%d down=%d first=%s ray=%s route=%s worker=%d reason=%s", time.Now().Format("15:04:05.000"), p.clientAddr, target, time.Since(started), upload.total, download.total, result.direction, ray, route, id, reason)
+	}
+	return result.err
+}
+
+// Each meter has one writer. Read totals only after relay joins both pumps.
+type meter struct {
+	writer          io.Writer
+	total, previous int64
+	client, target  string
+	last            time.Time
+}
+
+func (m *meter) Write(data []byte) (int, error) {
+	n, err := m.writer.Write(data)
+	m.total += int64(n)
+	if m.target != "" && time.Since(m.last) >= 5*time.Second {
+		now := time.Now()
+		rate := float64(m.total-m.previous) * 8 / now.Sub(m.last).Seconds() / 1e6
+		log.Printf("[下行] %s %s %s bytes=%d interval=%s Mbps=%.2f", now.Format("15:04:05.000"), m.client, m.target, m.total, now.Sub(m.last).Round(time.Millisecond), rate)
+		m.previous, m.last = m.total, now
+	}
+	return n, err
+}
+
+func (p *ProxyClient) fail(mode int) {
+	p.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	utils.SendErrorResponse(p.Conn, mode)
+}
+
+type relayResult struct {
+	direction string
+	err       error
+}
+
+func relay(local, remote io.Closer, up, down func() error) relayResult {
+	done := make(chan relayResult, 2)
+	go func() { done <- relayResult{"upload", up()} }()
+	go func() { done <- relayResult{"download", down()} }()
+	result := <-done
+	local.Close()
+	if ws, ok := remote.(*utils.WebSocketWrap); ok && (result.err == nil || result.err == io.EOF) {
+		ws.CloseNormal()
+	} else {
+		remote.Close()
+	}
+	<-done
+	return result
+}
+
+func pump(dst io.Writer, src io.Reader) error {
+	b := bufferPool.Get().(*[32768]byte)
+	defer bufferPool.Put(b)
+	// Hide WriterTo so TCPConn and bufio.Reader cannot bypass the pooled buffer.
+	_, err := io.CopyBuffer(dst, struct{ io.Reader }{src}, b[:])
+	return err
+}
+
+type messageReader interface {
+	NextReader() (int, io.Reader, error)
+	Delivered(int64) error
+	Credit(string) error
+}
+
+func receive(ws messageReader, dst io.Writer) error {
+	b := bufferPool.Get().(*[32768]byte)
+	defer bufferPool.Put(b)
+	for {
+		typ, r, err := ws.NextReader()
+		if err != nil {
+			return err
+		}
+		if typ == websocket.TextMessage {
+			msg, err := io.ReadAll(io.LimitReader(r, 4096))
+			if err != nil {
+				return err
+			}
+			if string(msg) == "CLOSE" {
+				return nil
+			}
+			if err := ws.Credit(string(msg)); err != nil {
+				return err
+			}
+			continue
+		}
+		n, err := io.CopyBuffer(dst, r, b[:])
+		if err == nil {
+			err = ws.Delivered(n)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -326,13 +464,14 @@ func (p *ProxyClient) handleSOCKS5() {
 
 		log.Printf("[SOCKS5] %s -> %s", p.clientAddr, target)
 
-		if err := p.handleTunnel(target, utils.ModeSOCKS5, "", http.MethodConnect); err != nil {
+		if err := p.handleTunnel(target, utils.ModeSOCKS5, http.MethodConnect); err != nil {
 			if !utils.IsNormalCloseError(err) {
 				log.Printf("[SOCKS5] %s 代理失败: %v", p.clientAddr, err)
 			}
 		}
 
 	case 0x03: // UDP ASSOCIATE
+		p.Conn.SetReadDeadline(time.Time{})
 		p.handleUDPAssociate(p.Conn, p.clientAddr)
 
 	default:
@@ -374,28 +513,25 @@ func (p *ProxyClient) handleUDPAssociate(tcpConn io.ReadWriter, clientAddr strin
 	}
 
 	// 启动 UDP 处理
-	stopChan := make(chan struct{})
-	go p.handleUDPRelay(udpConn, clientAddr, stopChan)
+	ctx, cancel := context.WithCancel(p.ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); p.handleUDPRelay(ctx, udpConn, clientAddr) }()
 
 	// 保持 TCP 连接，直到客户端关闭
 	buf := make([]byte, 1)
 	tcpConn.Read(buf) //nolint:errcheck
 
-	close(stopChan)
+	cancel()
 	udpConn.Close() //nolint:errcheck
+	<-done
 	log.Printf("[UDP] %s UDP ASSOCIATE 连接关闭", clientAddr)
 }
 
-func (p *ProxyClient) handleUDPRelay(udpConn *net.UDPConn, clientAddr string, stopChan chan struct{}) {
+func (p *ProxyClient) handleUDPRelay(ctx context.Context, udpConn *net.UDPConn, clientAddr string) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	buf := make([]byte, 65535)
 	for {
-		select {
-		case <-stopChan:
-			return
-		default:
-		}
-
-		udpConn.SetReadDeadline(time.Now().Add(1 * time.Second)) //nolint:errcheck
 		n, addr, err := udpConn.ReadFromUDP(buf)
 		if err != nil {
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
@@ -460,13 +596,25 @@ func (p *ProxyClient) handleUDPRelay(udpConn *net.UDPConn, clientAddr string, st
 			continue
 		}
 
-		udpData := data[headerLen:]
 		target := fmt.Sprintf("%s:%d", dstHost, dstPort)
 
 		// 检查是否是 DNS 查询（端口 53）
 		if dstPort == 53 {
 			log.Printf("[UDP-DNS] %s -> %s (DoH 查询)", clientAddr, target)
-			go p.handleDNSQuery(udpConn, addr, udpData, data[:headerLen])
+			select {
+			case p.Ech.dnsSlots <- struct{}{}:
+				packet := bytes.Clone(data)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					defer func() { <-p.Ech.dnsSlots }()
+					p.handleDNSQuery(ctx, udpConn, addr, packet[headerLen:], packet[:headerLen])
+				}()
+			case <-ctx.Done():
+				return
+			default:
+				log.Printf("[UDP] DNS 并发已满")
+			}
 		} else {
 			log.Printf("[UDP] %s -> %s (暂不支持非 DNS UDP)", clientAddr, target)
 			// 这里可以扩展支持其他 UDP 流量
@@ -474,9 +622,9 @@ func (p *ProxyClient) handleUDPRelay(udpConn *net.UDPConn, clientAddr string, st
 	}
 }
 
-func (p *ProxyClient) handleDNSQuery(udpConn *net.UDPConn, clientAddr *net.UDPAddr, dnsQuery []byte, socks5Header []byte) {
+func (p *ProxyClient) handleDNSQuery(ctx context.Context, udpConn *net.UDPConn, clientAddr *net.UDPAddr, dnsQuery []byte, socks5Header []byte) {
 	// 通过 DoH 查询（使用重命名后的函数）
-	dnsResponse, err := p.queryDoHForProxy(dnsQuery)
+	dnsResponse, err := p.queryDoHForProxy(ctx, dnsQuery)
 	if err != nil {
 		log.Printf("[UDP-DNS] DoH 查询失败: %v", err)
 		return
@@ -497,25 +645,46 @@ func (p *ProxyClient) handleDNSQuery(udpConn *net.UDPConn, clientAddr *net.UDPAd
 	log.Printf("[UDP-DNS] DoH 查询成功，响应 %d 字节", len(dnsResponse))
 }
 
+func (p *ProxyClient) dialWebSocketTCP(ctx context.Context, network, addr string) (net.Conn, error) {
+	if ip := p.clientConfig.ServerIP; ip != "" {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		addr = net.JoinHostPort(ip, port)
+	}
+	c, err := p.Ech.dialEndpoint(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if n := p.clientConfig.WSReceiveBytes; n > 0 {
+		if tcp, ok := c.(*net.TCPConn); ok {
+			if err := tcp.SetReadBuffer(n); err != nil {
+				log.Printf("[WebSocket] 设置接收缓冲区失败，保留系统配置: %v", err)
+			}
+		}
+	}
+	return c, nil
+}
+
 func (p *ProxyClient) dialWebSocketWithECH() (*utils.WebSocketWrap, error) {
-	host, port, path, err := utils.ParseServerAddr(p.clientConfig.ServerAddr)
+	if p.clientConfig.workers != nil {
+		w, _, e := p.dialWorker(p.ctx, 0)
+		return w, e
+	}
+	return p.dialAddress(p.clientConfig.ServerAddr)
+}
+func (p *ProxyClient) dialAddress(addr string) (*utils.WebSocketWrap, error) {
+	host, port, path, err := utils.ParseServerAddr(addr)
 	if err != nil {
 		return nil, err
 	}
 
-	wsURL := fmt.Sprintf("wss://%s:%s%s", host, port, path)
+	wsURL := "wss://" + net.JoinHostPort(host, port) + path
 
-	echBytes, echErr := p.Ech.GetECHList()
-	if echErr != nil {
-		return nil, echErr
-	}
-
-	tlsCfg, tlsErr := p.Ech.BuildTLSConfigWithECH(p.clientConfig.ServerAddr, echBytes)
-	if tlsErr != nil {
-		return nil, tlsErr
-	}
-
+	tlsCfg := p.Ech.tlsConfig(host)
 	dialer := websocket.Dialer{
+		WriteBufferPool: &wsPool,
 		TLSClientConfig: tlsCfg,
 		Subprotocols: func() []string {
 			if len(p.clientConfig.Token) == 0 {
@@ -526,26 +695,51 @@ func (p *ProxyClient) dialWebSocketWithECH() (*utils.WebSocketWrap, error) {
 		HandshakeTimeout: 10 * time.Second,
 	}
 
-	if len(p.clientConfig.ServerIP) != 0 {
-		dialer.NetDial = func(network, address string) (net.Conn, error) {
-			_, port, err := net.SplitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			return net.DialTimeout(network, net.JoinHostPort(p.clientConfig.ServerIP, port), 10*time.Second)
-		}
+	if p.clientConfig.workers != nil {
+		dialer.HandshakeTimeout = 4 * time.Second
+	}
+	if p.clientConfig.ServerIP != "" || p.clientConfig.WSReceiveBytes > 0 {
+		dialer.NetDialContext = p.dialWebSocketTCP
 	}
 
-	wsConn, _, dialErr := dialer.Dial(wsURL, nil)
+	ctx := p.ctx
+	if p.clientConfig.Timings {
+		start := time.Now()
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn:           func(httptrace.GotConnInfo) { p.timing("tcp", start) },
+			TLSHandshakeStart: func() { start = time.Now() },
+			TLSHandshakeDone:  func(_ tls.ConnectionState, _ error) { p.timing("tls", start) },
+		})
+	}
+	headers := http.Header{"X-Ew-Flow": {"1"}}
+	if p.clientConfig.Timings {
+		headers.Set("X-Ew-Route", "1")
+	}
+	if p.clientConfig.NoFallback {
+		headers.Set("X-Ew-No-Fallback", "1")
+	}
+	wsConn, resp, dialErr := dialer.DialContext(ctx, wsURL, headers)
 	if dialErr != nil {
 		return nil, dialErr
 	}
 
-	return utils.NewWebSocketWrap(wsConn), nil
+	if p.clientConfig.NoFallback && resp.Header.Get("X-Ew-No-Fallback") != "1" {
+		wsConn.Close()
+		return nil, errors.New("Worker 未确认禁用备用转发")
+	}
+	w := utils.NewWebSocketWrap(wsConn)
+	w.RayID = resp.Header.Get("CF-Ray")
+	if resp.Header.Get("X-Ew-Flow") == "1" {
+		w.EnableFlow()
+		if p.clientConfig.Timings {
+			log.Printf("[流控] %s 已协商双向确认", p.clientAddr)
+		}
+	}
+	return w, nil
 }
 
 // queryDoHForProxy 通过 ECH 转发 DNS 查询到 Cloudflare DoH
-func (p *ProxyClient) queryDoHForProxy(dnsQuery []byte) ([]byte, error) {
+func (p *ProxyClient) queryDoHForProxy(ctx context.Context, dnsQuery []byte) ([]byte, error) {
 	_, port, _, err := utils.ParseServerAddr(p.clientConfig.ServerAddr)
 	if err != nil {
 		return nil, err
@@ -554,37 +748,9 @@ func (p *ProxyClient) queryDoHForProxy(dnsQuery []byte) ([]byte, error) {
 	// 构建 DoH URL
 	dohURL := fmt.Sprintf("https://cloudflare-dns.com:%s/dns-query", port)
 
-	tlsCfg, err := p.Ech.GetTlsCfg()
-	if err != nil {
-		return nil, fmt.Errorf("构建 TLS 配置失败: %w", err)
-	}
-	// 创建 HTTP 客户端
-	transport := &http.Transport{
-		TLSClientConfig: tlsCfg,
-		Proxy:           nil, // 显式设置为 nil 表示不使用任何代理
-	}
-
-	// 如果指定了 IP，使用自定义 Dialer
-	if len(p.clientConfig.ServerIP) != 0 {
-		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			_, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			dialer := &net.Dialer{
-				Timeout: 10 * time.Second,
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(p.clientConfig.ServerIP, port))
-		}
-	}
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   10 * time.Second,
-	}
-
+	client := p.Ech.dohClient(p.clientConfig.ServerIP)
 	// 发送 DoH 请求
-	req, err := http.NewRequest(http.MethodPost, dohURL, bytes.NewReader(dnsQuery))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, dohURL, bytes.NewReader(dnsQuery))
 	if err != nil {
 		return nil, err
 	}
@@ -602,5 +768,48 @@ func (p *ProxyClient) queryDoHForProxy(dnsQuery []byte) ([]byte, error) {
 		return nil, fmt.Errorf("DoH 响应错误: %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, 65536))
+}
+
+func (e *Ech) dohClient(ip string) *http.Client {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if c := e.clients[ip]; c != nil {
+		return c
+	}
+	tr := &http.Transport{
+		TLSClientConfig:       e.configLocked("cloudflare-dns.com").Clone(),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
+	if ip != "" {
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			return e.dialEndpoint(ctx, network, net.JoinHostPort(ip, port))
+		}
+	}
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	e.clients[ip] = client
+	return client
+}
+
+func (e *Ech) dialEndpoint(ctx context.Context, network, addr string) (net.Conn, error) {
+	if e.dial != nil {
+		return e.dial(ctx, network, addr)
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, addr)
+}
+
+func (p *ProxyClient) openTarget(ws *utils.WebSocketWrap, target string, mode int) error {
+	stop := context.AfterFunc(p.ctx, func() { ws.Close() })
+	defer stop()
+	return ws.Connect(target, mode)
 }
